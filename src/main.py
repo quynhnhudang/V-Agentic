@@ -7,7 +7,7 @@ Exposes:
     POST /api/v1/dispatch   -> accepts a transcribed technician query,
                                 checks Redis cache, and on a miss routes
                                 the query through the LangGraph engine,
-                                caching the result.
+                                caching the result (successful runs only).
     GET  /healthz           -> liveness/readiness probe for Docker/K8s.
 
 Run directly:
@@ -21,13 +21,15 @@ import time
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, HTTPException, status
+from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ValidationError
 
 from src.agent import run_agent
 from src.cache.redis_client import dispatch_cache
 from src.config import settings
 from src.graph_db.neo4j_client import neo4j_client
+from src.schemas import NextBestAction
 
 logging.basicConfig(
     level=logging.INFO,
@@ -42,7 +44,7 @@ async def lifespan(_app: FastAPI):
     logger.info("Starting FieldOps API Gateway...")
     try:
         neo4j_client.connect()
-    except Exception:  # noqa: BLE001
+    except Exception:  # noqa: BLE001 - startup must not fail if Neo4j is down
         logger.warning("Neo4j not reachable at startup; will retry on first query.")
     yield
     logger.info("Shutting down FieldOps API Gateway...")
@@ -73,14 +75,9 @@ class DispatchRequest(BaseModel):
     )
 
 
-class DispatchResponse(BaseModel):
-    """Structured Next-Best-Action response."""
+class DispatchResponse(NextBestAction):
+    """Structured Next-Best-Action response plus gateway metadata."""
 
-    summary: str
-    resolution_steps: list[str]
-    safety_warnings: list[str]
-    severity: str
-    requires_human_escalation: bool
     cache_hit: bool
     latency_ms: float
 
@@ -92,7 +89,7 @@ class DispatchResponse(BaseModel):
 @app.get("/healthz", tags=["ops"])
 async def health_check() -> JSONResponse:
     """Basic liveness probe; also surfaces downstream dependency health."""
-    redis_ok = dispatch_cache.health_check()
+    redis_ok = await run_in_threadpool(dispatch_cache.health_check)
     return JSONResponse(
         status_code=status.HTTP_200_OK,
         content={"status": "ok", "redis_connected": redis_ok},
@@ -110,32 +107,59 @@ async def dispatch(request: DispatchRequest) -> DispatchResponse:
     Receive a transcribed query, check the Redis cache (hashed on query
     text), and on a miss run it through the LangGraph multi-agent engine,
     caching the structured result for future identical queries.
+
+    The agent, Neo4j driver and Redis client are all synchronous, so every
+    blocking call runs in Starlette's worker threadpool to keep the event
+    loop free for other requests. Fallback / degraded results (any node
+    reported an error) are returned to the caller but never cached.
     """
     start = time.perf_counter()
 
     if not request.query_text.strip():
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="query_text cannot be empty.")
 
-    cached = dispatch_cache.get(request.query_text)
+    cached = await run_in_threadpool(dispatch_cache.get, request.query_text)
     if cached is not None:
-        elapsed_ms = (time.perf_counter() - start) * 1000
-        logger.info("Cache HIT for query (technician_id=%s)", request.technician_id)
-        return DispatchResponse(**cached, cache_hit=True, latency_ms=round(elapsed_ms, 2))
+        try:
+            elapsed_ms = (time.perf_counter() - start) * 1000
+            response = DispatchResponse(**cached, cache_hit=True, latency_ms=round(elapsed_ms, 2))
+            logger.info("Cache HIT for query (technician_id=%s)", request.technician_id)
+            return response
+        except (TypeError, ValidationError):
+            logger.warning("Cached payload failed validation; ignoring and re-running agent.")
 
     logger.info("Cache MISS; routing through LangGraph agent (technician_id=%s)", request.technician_id)
     try:
-        decision = run_agent(request.query_text)
-    except Exception as exc:  # noqa: BLE001
+        result = await run_in_threadpool(run_agent, request.query_text)
+    except Exception as exc:
         logger.exception("Agent execution failed.")
         raise HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,
             detail=f"Agent engine failure: {exc}",
         ) from exc
 
-    dispatch_cache.set(request.query_text, decision, ttl_seconds=settings.redis_cache_ttl_seconds)
-
+    # Validate before caching so a malformed decision is never persisted.
     elapsed_ms = (time.perf_counter() - start) * 1000
-    return DispatchResponse(**decision, cache_hit=False, latency_ms=round(elapsed_ms, 2))
+    try:
+        response = DispatchResponse(**result.decision, cache_hit=False, latency_ms=round(elapsed_ms, 2))
+    except (TypeError, ValidationError) as exc:
+        logger.exception("Agent returned a malformed decision payload.")
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="Agent engine returned a malformed decision.",
+        ) from exc
+
+    if result.cacheable:
+        await run_in_threadpool(
+            dispatch_cache.set,
+            request.query_text,
+            result.decision,
+            settings.redis_cache_ttl_seconds,
+        )
+    else:
+        logger.warning("Not caching degraded agent result: %s", result.error)
+
+    return response
 
 
 if __name__ == "__main__":

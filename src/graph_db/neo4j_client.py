@@ -14,7 +14,7 @@ Responsibilities:
 from __future__ import annotations
 
 import logging
-from typing import Any
+from typing import Any, Self
 
 from neo4j import Driver, GraphDatabase
 from neo4j.exceptions import Neo4jError, ServiceUnavailable
@@ -22,6 +22,62 @@ from neo4j.exceptions import Neo4jError, ServiceUnavailable
 from src.config import settings
 
 logger = logging.getLogger(__name__)
+
+# Per-metric telemetry properties stored on every Equipment node. Each holds
+# the latest known value of that metric (property names encode the unit).
+TELEMETRY_PROPERTIES: tuple[str, ...] = (
+    "packet_loss_pct",
+    "cpu_load_pct",
+    "latency_ms",
+    "signal_strength_dbm",
+    "temperature_c",
+)
+
+# Properties written by older versions of the ETL (single "latest metric"
+# snapshot). Removed on upsert so re-running the ETL migrates old nodes.
+_LEGACY_PROPERTIES: tuple[str, ...] = (
+    "last_metric_name",
+    "last_metric_value",
+    "last_metric_unit",
+)
+
+# Cypher map-projection fragment, built from the constant tuple above (never
+# from user input), e.g. ".equipment_id, .equipment_type, .packet_loss_pct".
+_NODE_PROJECTION = ", ".join(
+    f".{prop}" for prop in ("equipment_id", "equipment_type", *TELEMETRY_PROPERTIES)
+)
+_LEGACY_REMOVE = ", ".join(f"n.{prop}" for prop in _LEGACY_PROPERTIES)
+
+_NODE_UPSERT_CYPHER = f"""
+MERGE (n:Equipment {{equipment_id: $equipment_id}})
+SET n.equipment_type = $equipment_type,
+    n.site_name = $site_name,
+    n.last_raw_log = $last_raw_log,
+    n.last_seen = $last_seen,
+    n += $metrics
+REMOVE {_LEGACY_REMOVE}
+"""
+
+
+def _node_params(record: dict[str, Any]) -> dict[str, Any]:
+    """
+    Build Cypher parameters for an equipment upsert. Only known telemetry
+    properties are passed through, so arbitrary keys can never be written
+    onto the node via the `n += $metrics` map merge.
+    """
+    metrics = {
+        prop: float(value)
+        for prop, value in (record.get("metrics") or {}).items()
+        if prop in TELEMETRY_PROPERTIES and value is not None
+    }
+    return {
+        "equipment_id": record["equipment_id"],
+        "equipment_type": record["equipment_type"],
+        "site_name": record["site_name"],
+        "last_raw_log": record.get("last_raw_log", ""),
+        "last_seen": record.get("last_seen", ""),
+        "metrics": metrics,
+    }
 
 
 class Neo4jClient:
@@ -57,11 +113,11 @@ class Neo4jClient:
             self._driver.close()
             self._driver = None
 
-    def __enter__(self) -> "Neo4jClient":
+    def __enter__(self) -> Self:
         self.connect()
         return self
 
-    def __exit__(self, *_exc_info: Any) -> None:
+    def __exit__(self, *_exc_info: object) -> None:
         self.close()
 
     # ------------------------------------------------------------------
@@ -73,8 +129,10 @@ class Neo4jClient:
         self.connect()
         assert self._driver is not None
         statements = [
-            "CREATE CONSTRAINT equipment_id_unique IF NOT EXISTS "
-            "FOR (n:Equipment) REQUIRE n.equipment_id IS UNIQUE",
+            (
+                "CREATE CONSTRAINT equipment_id_unique IF NOT EXISTS "
+                "FOR (n:Equipment) REQUIRE n.equipment_id IS UNIQUE"
+            ),
         ]
         with self._driver.session() as session:
             for stmt in statements:
@@ -86,19 +144,15 @@ class Neo4jClient:
         Upsert a single equipment node (CellTower / Router / Switch) and,
         if a parent_id is present, connect it with a FEEDS_INTO relationship
         representing downstream network dependency.
+
+        `record` keys: equipment_id, equipment_type, site_name, parent_id,
+        last_raw_log, last_seen, and `metrics` (a dict of
+        TELEMETRY_PROPERTIES -> latest value). MERGE keeps this idempotent.
         """
         self.connect()
         assert self._driver is not None
 
-        cypher = """
-        MERGE (n:Equipment {equipment_id: $equipment_id})
-        SET n.equipment_type = $equipment_type,
-            n.site_name = $site_name,
-            n.last_metric_name = $metric_name,
-            n.last_metric_value = $metric_value,
-            n.last_metric_unit = $unit,
-            n.last_raw_log = $raw_log_message,
-            n.last_seen = $timestamp
+        cypher = _NODE_UPSERT_CYPHER + """
         WITH n
         CALL apoc.do.when(
             $parent_id IS NOT NULL AND $parent_id <> '',
@@ -111,17 +165,7 @@ class Neo4jClient:
         """
         # NOTE: apoc.do.when requires the APOC plugin. For environments
         # without APOC, use the fallback method `upsert_equipment_node_basic`.
-        params = {
-            "equipment_id": record["equipment_id"],
-            "equipment_type": record["equipment_type"],
-            "site_name": record["site_name"],
-            "metric_name": record["metric_name"],
-            "metric_value": record["metric_value"],
-            "unit": record["unit"],
-            "raw_log_message": record["raw_log_message"],
-            "timestamp": record["timestamp"],
-            "parent_id": record.get("parent_id") or None,
-        }
+        params = {**_node_params(record), "parent_id": record.get("parent_id") or None}
         try:
             with self._driver.session() as session:
                 session.run(cypher, params)
@@ -133,41 +177,26 @@ class Neo4jClient:
             self.upsert_equipment_node_basic(record)
 
     def upsert_equipment_node_basic(self, record: dict[str, Any]) -> None:
-        """APOC-free fallback: two MERGE statements instead of one conditional."""
+        """
+        APOC-free upsert: one MERGE for the node (with all latest telemetry
+        properties) and, if parent_id is set, one MERGE for the FEEDS_INTO
+        edge. Accepts the same `record` shape as `upsert_equipment_node`.
+        """
         self.connect()
         assert self._driver is not None
 
-        node_cypher = """
-        MERGE (n:Equipment {equipment_id: $equipment_id})
-        SET n.equipment_type = $equipment_type,
-            n.site_name = $site_name,
-            n.last_metric_name = $metric_name,
-            n.last_metric_value = $metric_value,
-            n.last_metric_unit = $unit,
-            n.last_raw_log = $raw_log_message,
-            n.last_seen = $timestamp
-        """
         edge_cypher = """
         MATCH (n:Equipment {equipment_id: $equipment_id})
         MERGE (p:Equipment {equipment_id: $parent_id})
         MERGE (p)-[:FEEDS_INTO]->(n)
         """
-        params = {
-            "equipment_id": record["equipment_id"],
-            "equipment_type": record["equipment_type"],
-            "site_name": record["site_name"],
-            "metric_name": record["metric_name"],
-            "metric_value": record["metric_value"],
-            "unit": record["unit"],
-            "raw_log_message": record["raw_log_message"],
-            "timestamp": record["timestamp"],
-        }
+        params = _node_params(record)
         with self._driver.session() as session:
-            session.run(node_cypher, params)
+            session.run(_NODE_UPSERT_CYPHER, params)
             if record.get("parent_id"):
                 session.run(
                     edge_cypher,
-                    {**params, "parent_id": record["parent_id"]},
+                    {"equipment_id": params["equipment_id"], "parent_id": record["parent_id"]},
                 )
 
     # ------------------------------------------------------------------
@@ -181,37 +210,56 @@ class Neo4jClient:
         Given an equipment_id, return all downstream components that would
         be impacted if this node fails, walking FEEDS_INTO relationships
         up to `max_depth` hops.
+
+        Returns a single-element list (or [] if the equipment is unknown):
+            {
+                "root_id", "root_type", "site_name",
+                "root_telemetry": {<TELEMETRY_PROPERTIES>: value | None},
+                "downstream_impact": [
+                    {"equipment_id", "equipment_type", <TELEMETRY_PROPERTIES>...},
+                ],
+            }
+        Missing metrics come back as None.
         """
         self.connect()
         assert self._driver is not None
 
+        depth = int(max_depth)
         cypher = f"""
         MATCH (root:Equipment {{equipment_id: $equipment_id}})
-        OPTIONAL MATCH path = (root)-[:FEEDS_INTO*1..{max_depth}]->(downstream:Equipment)
-        RETURN root.equipment_id AS root_id,
-               root.equipment_type AS root_type,
-               root.site_name AS site_name,
-               collect(DISTINCT {{
-                   equipment_id: downstream.equipment_id,
-                   equipment_type: downstream.equipment_type,
-                   last_metric_name: downstream.last_metric_name,
-                   last_metric_value: downstream.last_metric_value
-               }}) AS downstream_impact
+        OPTIONAL MATCH (root)-[:FEEDS_INTO*1..{depth}]->(downstream:Equipment)
+        WITH root, collect(DISTINCT downstream) AS downstream_nodes
+        RETURN root {{ {_NODE_PROJECTION}, .site_name }} AS root,
+               [d IN downstream_nodes | d {{ {_NODE_PROJECTION} }}] AS downstream_impact
         """
         with self._driver.session() as session:
             result = session.run(cypher, {"equipment_id": equipment_id})
             record = result.single()
             if record is None:
                 return []
-            downstream = [d for d in record["downstream_impact"] if d.get("equipment_id")]
-            return [
-                {
-                    "root_id": record["root_id"],
-                    "root_type": record["root_type"],
-                    "site_name": record["site_name"],
-                    "downstream_impact": downstream,
-                }
-            ]
+            return [self._format_impact_record(record["root"], record["downstream_impact"])]
+
+    @staticmethod
+    def _format_impact_record(
+        root: dict[str, Any], downstream_nodes: list[dict[str, Any]]
+    ) -> dict[str, Any]:
+        """Shape raw Cypher projections into the graph_context dict used by the agent."""
+        downstream = [
+            {
+                "equipment_id": node.get("equipment_id"),
+                "equipment_type": node.get("equipment_type"),
+                **{prop: node.get(prop) for prop in TELEMETRY_PROPERTIES},
+            }
+            for node in downstream_nodes
+            if node and node.get("equipment_id")
+        ]
+        return {
+            "root_id": root.get("equipment_id"),
+            "root_type": root.get("equipment_type"),
+            "site_name": root.get("site_name"),
+            "root_telemetry": {prop: root.get(prop) for prop in TELEMETRY_PROPERTIES},
+            "downstream_impact": downstream,
+        }
 
 
 # Module-level singleton reused across the FastAPI app / agent graph.

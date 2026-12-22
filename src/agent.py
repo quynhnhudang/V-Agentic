@@ -24,7 +24,11 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import re
+import warnings
+from collections.abc import Iterable
+from dataclasses import asdict, dataclass
 from typing import Any, Literal, TypedDict
 
 from langchain_core.messages import HumanMessage, SystemMessage
@@ -38,8 +42,19 @@ from src.models.severity_model import (
     TelemetryFeatures,
     severity_predictor,
 )
+from src.schemas import NextBestAction
 
 logger = logging.getLogger(__name__)
+
+# langchain-openai 0.2.x warns on every structured-output call that passes a
+# Pydantic schema ("Streaming ... not yet supported") and then correctly
+# makes a normal, non-streaming request. We never stream that call, so the
+# warning is pure log noise.
+warnings.filterwarnings(
+    "ignore",
+    message="Streaming with Pydantic response_format not yet supported",
+    category=UserWarning,
+)
 
 _EQUIPMENT_ID_PATTERN = re.compile(
     r"\b(?:CELL-TWR|RTR|SW)-\d{3,5}\b", flags=re.IGNORECASE
@@ -57,6 +72,7 @@ class FieldOpsState(TypedDict, total=False):
     equipment_id: str | None             # Extracted equipment identifier
     route: Literal["escalate", "auto_resolve"]
     graph_context: dict[str, Any]        # Neo4j downstream-impact result
+    telemetry_features: dict[str, float]  # Feature vector fed to the severity model
     severity_label: str                  # e.g. "P1-Critical"
     severity_confidence: float
     final_decision: dict[str, Any]       # Structured Next-Best-Action payload
@@ -68,10 +84,15 @@ class FieldOpsState(TypedDict, total=False):
 # ---------------------------------------------------------------------------
 
 def _build_llm(temperature: float = 0.0) -> ChatOpenAI:
+    """
+    Build a chat model for the configured provider (LLM_PROVIDER). Groq,
+    OpenAI and Ollama all expose OpenAI-compatible APIs, so a single
+    ChatOpenAI client works for each; only the base URL differs.
+    """
     return ChatOpenAI(
         model=settings.openai_model,
         api_key=settings.openai_api_key,
-        base_url="https://api.groq.com/openai/v1",
+        base_url=settings.resolved_llm_base_url,
         temperature=temperature,
     )
 
@@ -105,9 +126,9 @@ def extract_entities_node(state: FieldOpsState) -> dict[str, Any]:
         response = llm.invoke([HumanMessage(content=prompt)])
         candidate = response.content.strip().upper()
         equipment_id = None if candidate == "NONE" else candidate
-    except Exception:  # noqa: BLE001
+    except Exception as exc:
         logger.exception("LLM entity extraction failed; proceeding without equipment_id.")
-        equipment_id = None
+        return {"equipment_id": None, "error": f"Entity extraction failed: {exc}"}
 
     return {"equipment_id": equipment_id}
 
@@ -161,12 +182,16 @@ def escalation_node(state: FieldOpsState) -> dict[str, Any]:
         "resolution_steps": [
             "Do not attempt further remote remediation.",
             "Contact the Network Operations Center (NOC) on the emergency line.",
-            "Provide your location, equipment ID (if known), and a description "
-            "of the observed conditions.",
+            (
+                "Provide your location, equipment ID (if known), and a description "
+                "of the observed conditions."
+            ),
         ],
         "safety_warnings": [
-            "If there is any risk to personal safety (fire, live electrical, "
-            "structural damage), evacuate the area immediately and call 911.",
+            (
+                "If there is any risk to personal safety (fire, live electrical, "
+                "structural damage), evacuate the area immediately and call 911."
+            ),
         ],
         "severity": "P1-Critical" if state.get("route") == "escalate" else "Unknown",
         "requires_human_escalation": True,
@@ -196,7 +221,7 @@ def graph_retrieval_node(
         if not graph_context:
             logger.warning("No graph context found for equipment_id=%s", equipment_id)
         return {"graph_context": graph_context}
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:
         logger.exception("Neo4j graph retrieval failed for %s", equipment_id)
         return {"graph_context": {}, "error": f"Graph retrieval failed: {exc}"}
 
@@ -205,28 +230,60 @@ def graph_retrieval_node(
 # Node: Severity Classification (PyTorch)
 # ---------------------------------------------------------------------------
 
+def _numeric_values(values: Iterable[Any]) -> list[float]:
+    """Keep only finite numeric values (drops None, NaN, bools, strings)."""
+    numbers: list[float] = []
+    for value in values:
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            continue
+        if math.isfinite(value):
+            numbers.append(float(value))
+    return numbers
+
+
+def build_telemetry_features(graph_context: dict[str, Any]) -> TelemetryFeatures:
+    """
+    Derive the severity model's feature vector from the graph context.
+
+    Combines the root equipment's own latest telemetry with the worst case
+    across its downstream nodes: max packet loss, latency, CPU load and
+    temperature, and min (weakest) signal strength. Any metric with no
+    reading anywhere falls back to the `TelemetryFeatures` default.
+    """
+    root = graph_context.get("root_telemetry") or {}
+    nodes = [root, *(graph_context.get("downstream_impact") or [])]
+    defaults = TelemetryFeatures()
+
+    def observed(prop: str) -> list[float]:
+        return _numeric_values(node.get(prop) for node in nodes)
+
+    return TelemetryFeatures(
+        signal_strength_dbm=min(observed("signal_strength_dbm"), default=defaults.signal_strength_dbm),
+        packet_loss_pct=max(observed("packet_loss_pct"), default=defaults.packet_loss_pct),
+        latency_ms=max(observed("latency_ms"), default=defaults.latency_ms),
+        cpu_load_pct=max(observed("cpu_load_pct"), default=defaults.cpu_load_pct),
+        temperature_celsius=max(observed("temperature_c"), default=defaults.temperature_celsius),
+    )
+
+
 def severity_classification_node(
     state: FieldOpsState, predictor: SeverityPredictor | None = None
 ) -> dict[str, Any]:
     """
-    Build a feature vector from the graph context's latest telemetry and
-    run it through the PyTorch severity classifier.
+    Build a feature vector from the root equipment's telemetry plus the
+    worst-case downstream telemetry, and run it through the PyTorch
+    severity classifier.
     """
     predictor = predictor or severity_predictor
-    graph_context = state.get("graph_context", {})
-
-    # In a full system, feature values would come from the ETL'd telemetry
-    # store per equipment. Here we derive a representative feature set
-    # from whatever the graph node currently reports, with safe defaults.
-    downstream = graph_context.get("downstream_impact", [])
-    packet_loss = next(
-        (d["last_metric_value"] for d in downstream if d.get("last_metric_name") == "packet_loss"),
-        5.0,
-    )
-    features = TelemetryFeatures(packet_loss_pct=float(packet_loss))
+    features = build_telemetry_features(state.get("graph_context") or {})
+    logger.info("Severity features: %s", features)
 
     label, confidence = predictor.predict(features)
-    return {"severity_label": label.value, "severity_confidence": confidence}
+    return {
+        "telemetry_features": asdict(features),
+        "severity_label": label.value,
+        "severity_confidence": confidence,
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -234,56 +291,78 @@ def severity_classification_node(
 # ---------------------------------------------------------------------------
 
 _ACTION_SYSTEM_PROMPT = """You are a senior telecom field-operations assistant.
-Given a technician's query, the affected equipment's downstream network \
-topology, and an ML-derived severity classification, produce a single \
-JSON object (no prose, no markdown fences) with exactly these keys:
+Given a technician's query, the affected equipment's telemetry and downstream \
+network topology, and an ML-derived severity classification, return a \
+Next-Best-Action as a JSON object with these fields:
   - "summary": a one or two sentence plain-English summary of the issue
   - "resolution_steps": an ordered list of concrete, actionable steps
   - "safety_warnings": a list of relevant safety warnings (can be empty)
-  - "severity": the severity label as given
-  - "requires_human_escalation": boolean, false for this automated path
-Respond with ONLY the JSON object."""
+  - "severity": the severity label exactly as given
+  - "requires_human_escalation": true only if the technician cannot safely \
+resolve the issue alone (e.g. suspected fiber cut, physical damage, or a \
+safety hazard); otherwise false
+Ground every step in the telemetry provided and never invent readings."""
+
+
+def _fallback_decision(state: FieldOpsState) -> dict[str, Any]:
+    """Safe payload returned when the LLM call or its validation fails."""
+    return NextBestAction(
+        summary="Automated action generation failed; manual review required.",
+        resolution_steps=["Escalate to NOC for manual assessment."],
+        safety_warnings=[],
+        severity=state.get("severity_label", "Unknown"),
+        requires_human_escalation=True,
+    ).model_dump()
 
 
 def action_node(state: FieldOpsState) -> dict[str, Any]:
-    """Generate the final structured Next-Best-Action JSON via the LLM."""
-    llm = _build_llm(temperature=0.2)
+    """
+    Generate the final Next-Best-Action via LLM structured output.
 
+    `with_structured_output(NextBestAction)` makes the provider return
+    schema-conformant JSON (strict `json_schema` by default; see
+    LLM_STRUCTURED_OUTPUT_METHOD), which LangChain parses straight into the
+    Pydantic model, so no manual JSON parsing is needed. The severity is
+    always taken from the classifier, never from the LLM. The model may
+    raise `requires_human_escalation` but its other output is advisory.
+    Any failure yields a safe fallback flagged with `error` (never cached).
+    """
     user_content = json.dumps(
         {
             "technician_query": state["user_query"],
             "equipment_id": state.get("equipment_id"),
             "graph_context": state.get("graph_context", {}),
+            "telemetry_features": state.get("telemetry_features", {}),
             "severity_label": state.get("severity_label", "Unknown"),
             "severity_confidence": state.get("severity_confidence", 0.0),
         }
     )
+    messages = [
+        SystemMessage(content=_ACTION_SYSTEM_PROMPT),
+        HumanMessage(content=user_content),
+    ]
 
     try:
-        response = llm.invoke(
-            [
-                SystemMessage(content=_ACTION_SYSTEM_PROMPT),
-                HumanMessage(content=user_content),
-            ]
+        structured_llm = _build_llm(temperature=0.2).with_structured_output(
+            NextBestAction, method=settings.llm_structured_output_method
         )
-        raw_text = response.content.strip()
-        # Defensive parsing: strip accidental code fences if the model adds them.
-        if raw_text.startswith("```"):
-            raw_text = raw_text.strip("`")
-            raw_text = raw_text.split("\n", 1)[-1] if raw_text.lower().startswith("json") else raw_text
-        decision = json.loads(raw_text)
-    except (json.JSONDecodeError, Exception) as exc:  # noqa: BLE001
-        logger.exception("Action node LLM call/parsing failed: %s", exc)
-        decision = {
-            "summary": "Automated action generation failed; manual review required.",
-            "resolution_steps": [
-                "Escalate to NOC for manual assessment.",
-            ],
-            "safety_warnings": [],
-            "severity": state.get("severity_label", "Unknown"),
-            "requires_human_escalation": True,
+        result = structured_llm.invoke(messages)
+        # json_schema / json_mode / function_calling all return the model
+        # instance; validate anyway (function_calling yields None if the
+        # model skips the tool call).
+        action = (
+            result if isinstance(result, NextBestAction) else NextBestAction.model_validate(result)
+        )
+    except Exception as exc:
+        logger.exception("Action node structured-output call failed.")
+        # Flag the fallback so the gateway never caches it.
+        return {
+            "final_decision": _fallback_decision(state),
+            "error": f"Action generation failed: {exc}",
         }
 
+    decision = action.model_dump()
+    decision["severity"] = state.get("severity_label") or action.severity
     return {"final_decision": decision}
 
 
@@ -326,14 +405,38 @@ def build_agent_graph():
 fieldops_agent = build_agent_graph()
 
 
-def run_agent(user_query: str) -> dict[str, Any]:
-    """Convenience entrypoint: run the full graph for a single query."""
+@dataclass(frozen=True)
+class AgentResult:
+    """Outcome of one agent run: the decision plus any recoverable error."""
+
+    decision: dict[str, Any]
+    error: str | None = None
+
+    @property
+    def cacheable(self) -> bool:
+        """Only clean runs may be cached; degraded/fallback payloads may not."""
+        return self.error is None
+
+
+_NO_DECISION: dict[str, Any] = {
+    "summary": "No decision was generated.",
+    "resolution_steps": [],
+    "safety_warnings": [],
+    "severity": "Unknown",
+    "requires_human_escalation": True,
+}
+
+
+def run_agent(user_query: str) -> AgentResult:
+    """
+    Convenience entrypoint: run the full graph for a single query.
+
+    Synchronous and blocking (LLM + Neo4j I/O); async callers should run it
+    in a worker thread (see `src.main.dispatch`).
+    """
     initial_state: FieldOpsState = {"user_query": user_query}
     final_state = fieldops_agent.invoke(initial_state)
-    return final_state.get("final_decision", {
-        "summary": "No decision was generated.",
-        "resolution_steps": [],
-        "safety_warnings": [],
-        "severity": "Unknown",
-        "requires_human_escalation": True,
-    })
+    decision = final_state.get("final_decision")
+    if not decision:
+        return AgentResult(decision=dict(_NO_DECISION), error="No decision was generated.")
+    return AgentResult(decision=decision, error=final_state.get("error"))

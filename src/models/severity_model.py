@@ -16,6 +16,7 @@ from __future__ import annotations
 import logging
 from dataclasses import dataclass
 from enum import Enum
+from typing import ClassVar
 
 import torch
 from torch import nn
@@ -84,12 +85,12 @@ class SeverityPredictor:
     sensible outputs, and exposes a clean `predict` API to the agent graph.
     """
 
-    _LABELS = [
+    _LABELS: ClassVar[tuple[SeverityLabel, ...]] = (
         SeverityLabel.P4_LOW,
         SeverityLabel.P3_MODERATE,
         SeverityLabel.P2_HIGH,
         SeverityLabel.P1_CRITICAL,
-    ]
+    )
 
     def __init__(self, model_path: str | None = None) -> None:
         self.model = SeverityClassifier()

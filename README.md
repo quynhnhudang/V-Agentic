@@ -136,6 +136,27 @@ fieldops-agentic-engine/
    edge device — keeping them out of the core install avoids build
    failures on machines (or Docker images) that never touch a microphone.
 
+   The default wake word is **"Hey Jarvis"** (`WAKE_WORD_MODEL=hey_jarvis`),
+   one of openWakeWord's pretrained models (`alexa`, `hey_mycroft`,
+   `hey_jarvis`, `hey_rhasspy`, `timer`, `weather`). Model files are
+   downloaded automatically on first run.
+
+   **Custom wake word (e.g. "Hey FieldOps").** openWakeWord has no
+   pretrained "Hey FieldOps" model, so it must be trained:
+
+   1. Open the official training notebook
+      ([`notebooks/automatic_model_training.ipynb`](https://github.com/dscripka/openWakeWord/tree/main/notebooks)
+      or the linked Google Colab) and set the target phrase to `hey field ops`.
+      It generates synthetic speech clips with a TTS model, augments them
+      with noise/reverb, and trains a small classifier (a free Colab GPU
+      is enough).
+   2. Export the trained model as **ONNX** (`hey_fieldops.onnx`) — the voice
+      service runs openWakeWord with the ONNX runtime on every platform.
+   3. Copy it to the edge device and point the service at the file:
+      `WAKE_WORD_MODEL=/path/to/hey_fieldops.onnx`.
+   4. Tune detection: if you get false triggers or misses, adjust
+      `WAKE_WORD_THRESHOLD` in `src/voice.py` (default `0.5`).
+
 6. **Run tests**
 
    ```bash

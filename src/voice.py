@@ -36,6 +36,7 @@ SAMPLE_RATE = 16_000
 CHANNELS = 1
 CHUNK_SIZE = 1280           # openWakeWord expects 80ms frames @ 16kHz
 RECORD_SECONDS = 5
+WAKE_WORD_THRESHOLD = 0.5
 TEMP_AUDIO_PATH = Path("/tmp/fieldops_capture.wav")
 
 
@@ -51,15 +52,36 @@ class WakeWordListener:
         try:
             import pyaudio  # noqa: F401
             from openwakeword.model import Model as OWWModel
+            from openwakeword.utils import download_models
         except ImportError as exc:
             raise RuntimeError(
                 "pyaudio and openwakeword must be installed to run the "
-                "voice edge service. Install via requirements.txt."
+                "voice edge service. Install via requirements-voice.txt."
             ) from exc
 
         self._pyaudio_module = __import__("pyaudio")
         self._model_name = wake_word_model or settings.wake_word_model
-        self._oww = OWWModel(wakeword_models=[self._model_name])
+
+        # openWakeWord's pip wheel ships no model files. download_models()
+        # fetches the shared feature models plus the named pretrained model
+        # (a no-op for files already on disk). For a custom model path no
+        # pretrained name matches, so only the feature models are fetched.
+        try:
+            download_models([self._model_name])
+        except Exception as exc:
+            raise RuntimeError(
+                f"Could not download openWakeWord models for '{self._model_name}'. "
+                "Check network access, or pre-download them once with "
+                "`python -c \"from openwakeword.utils import download_models; "
+                "download_models()\"`."
+            ) from exc
+
+        # ONNX runs everywhere (onnxruntime is a hard dependency of
+        # openwakeword); tflite-runtime is only installable on Linux.
+        self._oww = OWWModel(wakeword_models=[self._model_name], inference_framework="onnx")
+        # Prediction keys are the model name for pretrained models but the
+        # file stem for custom model paths, so read the key the model uses.
+        self._score_key = next(iter(self._oww.models))
         self._audio_interface = self._pyaudio_module.PyAudio()
         self._stream = None
         self._whisper_model = None  # lazy-loaded
@@ -132,8 +154,8 @@ class WakeWordListener:
                 audio_np = np.frombuffer(audio_chunk, dtype=np.int16)
                 prediction = self._oww.predict(audio_np)
 
-                score = prediction.get(self._model_name, 0.0)
-                if score > 0.5:
+                score = prediction.get(self._score_key, 0.0)
+                if score > WAKE_WORD_THRESHOLD:
                     logger.info("Wake word detected (score=%.2f). Recording query...", score)
                     wav_path = self._record_clip(stream)
                     query_text = self._transcribe(wav_path)

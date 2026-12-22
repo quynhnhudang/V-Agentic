@@ -18,6 +18,7 @@ import argparse
 import logging
 import sys
 from pathlib import Path
+from typing import Any
 
 import pandas as pd
 
@@ -42,6 +43,15 @@ REQUIRED_COLUMNS = [
 ]
 
 VALID_EQUIPMENT_TYPES = {"CellTower", "Router", "Switch"}
+
+# Raw CSV metric_name -> Equipment node property holding its latest value.
+METRIC_PROPERTY_MAP: dict[str, str] = {
+    "packet_loss": "packet_loss_pct",
+    "cpu_load": "cpu_load_pct",
+    "latency_ms": "latency_ms",
+    "signal_strength": "signal_strength_dbm",
+    "temperature": "temperature_c",
+}
 
 
 class TelemetryETLError(Exception):
@@ -110,31 +120,75 @@ def clean(df: pd.DataFrame) -> pd.DataFrame:
     return df.reset_index(drop=True)
 
 
+def build_equipment_records(df: pd.DataFrame) -> list[dict[str, Any]]:
+    """
+    Collapse cleaned telemetry rows into one upsert record per equipment_id.
+
+    Identity fields (type, site, parent) and `last_raw_log` / `last_seen`
+    come from the equipment's most recent row. `metrics` holds the latest
+    value of *each* metric separately (e.g. packet_loss_pct and
+    temperature_c), so a newer reading of one metric never overwrites an
+    older reading of a different metric. Unrecognized metric names are
+    logged and skipped.
+    """
+    if df.empty:
+        return []
+
+    # ISO-8601 UTC strings sort chronologically; stable sort keeps CSV
+    # order as the tie-breaker for identical timestamps.
+    ordered = df.sort_values("timestamp", kind="stable")
+
+    unknown = ~ordered["metric_name"].isin(METRIC_PROPERTY_MAP.keys())
+    if unknown.any():
+        logger.warning(
+            "Skipping %d rows with unrecognized metric_name: %s",
+            int(unknown.sum()),
+            sorted(ordered.loc[unknown, "metric_name"].unique().tolist()),
+        )
+
+    latest_metrics = (
+        ordered[~unknown]
+        .groupby(["equipment_id", "metric_name"], sort=False)
+        .tail(1)
+    )
+    metrics_by_equipment: dict[str, dict[str, float]] = {}
+    for row in latest_metrics.itertuples(index=False):
+        prop = METRIC_PROPERTY_MAP[row.metric_name]
+        metrics_by_equipment.setdefault(row.equipment_id, {})[prop] = float(row.metric_value)
+
+    latest_rows = ordered.groupby("equipment_id", sort=True).tail(1).sort_values("equipment_id")
+    return [
+        {
+            "equipment_id": row.equipment_id,
+            "equipment_type": row.equipment_type,
+            "site_name": row.site_name,
+            "parent_id": row.parent_id,
+            "last_raw_log": row.raw_log_message,
+            "last_seen": row.timestamp,
+            "metrics": metrics_by_equipment.get(row.equipment_id, {}),
+        }
+        for row in latest_rows.itertuples(index=False)
+    ]
+
+
 def load_to_neo4j(df: pd.DataFrame, client: Neo4jClient) -> int:
     """
-    Load each cleaned telemetry row into Neo4j as an Equipment node upsert.
-    Keeps only the *latest* metric snapshot per equipment_id as node
-    properties (graph is a live-state topology, not a full time series).
-    Returns the number of rows successfully loaded.
+    Load cleaned telemetry into Neo4j as one idempotent Equipment upsert
+    per equipment_id, storing the latest value of every metric as its own
+    node property (the graph is a live-state topology, not a time series).
+    Returns the number of equipment nodes successfully loaded.
     """
     client.ensure_constraints()
 
-    # Keep only the most recent row per equipment_id so node properties
-    # reflect the latest known telemetry snapshot.
-    latest = (
-        df.sort_values("timestamp")
-        .groupby("equipment_id", as_index=False)
-        .tail(1)
-    )
-
+    records = build_equipment_records(df)
     loaded = 0
-    for _, row in latest.iterrows():
+    for record in records:
         try:
-            client.upsert_equipment_node_basic(row.to_dict())
+            client.upsert_equipment_node_basic(record)
             loaded += 1
-        except Exception:  # noqa: BLE001 - log and continue on a per-row basis
-            logger.exception("Failed to load equipment_id=%s", row.get("equipment_id"))
-    logger.info("Loaded %d/%d equipment nodes into Neo4j", loaded, len(latest))
+        except Exception:
+            logger.exception("Failed to load equipment_id=%s", record.get("equipment_id"))
+    logger.info("Loaded %d/%d equipment nodes into Neo4j", loaded, len(records))
     return loaded
 
 
